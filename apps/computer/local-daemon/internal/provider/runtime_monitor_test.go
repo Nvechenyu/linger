@@ -1319,6 +1319,43 @@ func TestChangedInstallationsRespectsManagedPaths(t *testing.T) {
 	}
 }
 
+func TestChangedInstallationsDetectsFallbackAppearingBehindIncompatibleShim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts and symlinks")
+	}
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	shimDir := filepath.Join(root, "shims")
+	fallbackDir := filepath.Join(root, "fallback")
+	for _, dir := range []string{home, fallbackDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMiseShimPi(t, filepath.Join(shimDir, "pi"), filepath.Join(root, "mise", "bin", "mise"))
+
+	options := DiscoveryOptions{
+		Runtimes:    []string{"pi"},
+		Environment: map[string]string{"PATH": shimDir + string(os.PathListSeparator) + fallbackDir, "HOME": home},
+		Timeout:     5 * time.Second,
+	}
+	initial, err := Discover(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(initial.Diagnostics) != 1 || initial.Diagnostics[0].Status != "incompatible" {
+		t.Fatalf("initial diagnostic = %+v, want incompatible", initial.Diagnostics)
+	}
+	if changed := changedInstallations(t.Context(), initial.Diagnostics, options, nil); len(changed) != 0 {
+		t.Fatalf("changed = %v before fallback candidate exists", changed)
+	}
+
+	writeFakePiScript(t, filepath.Join(fallbackDir, "pi"), "1.5.2")
+	if changed := changedInstallations(t.Context(), initial.Diagnostics, options, nil); !reflect.DeepEqual(changed, []string{"pi"}) {
+		t.Fatalf("changed = %v after fallback pi appears behind shim, want [pi]", changed)
+	}
+}
+
 func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
 	if got, want := AllRuntimeTypes(), []string{"codex", "claude", "pi", "antigravity"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("AllRuntimeTypes() = %v, want %v", got, want)

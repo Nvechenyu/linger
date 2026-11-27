@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -960,4 +962,258 @@ func TestNormalizeRuntimeModelsCapsReasoningEffortsAt32(t *testing.T) {
 	if ValidRuntimeModel(overLimit) {
 		t.Fatal("ValidRuntimeModel accepted 33 allowed reasoning efforts")
 	}
+}
+
+func writeFakePiScript(t *testing.T, target, version string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo '%s'; exit 0; fi
+if [ "$1" = "auth" ]; then
+  echo '{"status":"ready"}'
+  exit 0
+fi
+if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+    *linger-probe*)
+      echo '{"type":"response","id":"linger-probe","command":"get_state","success":true,"data":{"isStreaming":false,"model":{"provider":"fixture","id":"model"},"thinkingLevel":"high"}}' ;;
+    *linger-models*)
+      echo '{"type":"response","id":"linger-models","command":"get_available_models","success":true,"data":{"models":[{"provider":"fixture","id":"model","name":"Fixture Model","reasoning":true,"contextWindow":128000}]}}' ;;
+    esac
+  done
+  exit 0
+fi
+exit 2
+`, version)
+	if err := os.WriteFile(target, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeMiseShimPi(t *testing.T, shimPath, targetPath string) {
+	t.Helper()
+	for _, dir := range []string{filepath.Dir(shimPath), filepath.Dir(targetPath)} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2026.1.0 macos-arm64 (2026-01-01)"
+  exit 0
+fi
+echo "Usage: mise [OPTIONS] [COMMAND]" >&2
+echo "error: unexpected argument '--mode' found" >&2
+exit 2
+`
+	if err := os.WriteFile(targetPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetPath, shimPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiscoverSkipsIncompatiblePathShimAndFallsBackToBundledPi(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts and symlinks")
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	root := t.TempDir()
+	home := filepath.Join(root, "users", "person")
+	shimDir := filepath.Join(home, ".local", "share", "mise", "shims")
+	shimPi := filepath.Join(shimDir, "pi")
+	miseTarget := filepath.Join(root, "homebrew", "Cellar", "mise", "2026.1.0", "bin", "mise")
+	writeMiseShimPi(t, shimPi, miseTarget)
+
+	bundledPi := filepath.Join(root, "app", "bundled-pi", "pi")
+	writeFakePiScript(t, bundledPi, "1.5.2")
+
+	result, err := Discover(context.Background(), DiscoveryOptions{
+		Runtimes:     []string{"pi"},
+		BundledPaths: map[string]string{"pi": bundledPi},
+		Environment:  map[string]string{"PATH": shimDir, "HOME": home},
+		Timeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Diagnostics) != 1 {
+		t.Fatalf("diagnostics len = %d, want 1", len(result.Diagnostics))
+	}
+	got := result.Diagnostics[0]
+	canonicalBundled, err := filepath.EvalSymlinks(bundledPi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "ready" || got.Version != "1.5.2" || got.ExecutablePath != canonicalBundled || got.EntryPath != bundledPi {
+		t.Fatalf("pi diagnostic = %+v, want ready 1.5.2 at %s", got, canonicalBundled)
+	}
+	if inst, ok := result.Installations["pi"]; !ok || inst.ExecutablePath != canonicalBundled {
+		t.Fatalf("Installations[pi] = %+v (ok=%v), want %s", inst, ok, canonicalBundled)
+	}
+	logText := logs.String()
+	for _, want := range []string{
+		`"msg":"runner.runtime_discovery.candidate_skipped"`,
+		`"runtime_type":"pi"`,
+		`"source":"path"`,
+		`"entry":"~/.local/share/mise/shims/pi"`,
+		`"code":"RUNTIME_INCOMPATIBLE"`,
+		`"remaining_candidates":1`,
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("logs missing %s:\n%s", want, logText)
+		}
+	}
+	if strings.Contains(logText, home) {
+		t.Fatalf("candidate_skipped log leaked user home path %q:\n%s", home, logText)
+	}
+}
+
+func TestDiscoverFallsBackAcrossPathAndManagedCandidatesAndPreservesFirstFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX scripts and symlinks")
+	}
+
+	t.Run("broken first PATH entry falls back to second PATH candidate before bundled", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		badDir := filepath.Join(root, "bad-bin")
+		goodDir := filepath.Join(root, "good-bin")
+		for _, dir := range []string{home, badDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(badDir, "pi"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secondPathPi := filepath.Join(goodDir, "pi")
+		writeFakePiScript(t, secondPathPi, "1.3.0")
+		bundledPi := filepath.Join(root, "bundled", "pi")
+		writeFakePiScript(t, bundledPi, "1.5.2")
+
+		result, err := Discover(context.Background(), DiscoveryOptions{
+			Runtimes:     []string{"pi"},
+			BundledPaths: map[string]string{"pi": bundledPi},
+			Environment:  map[string]string{"PATH": badDir + string(os.PathListSeparator) + goodDir, "HOME": home},
+			Timeout:      5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalSecond, err := filepath.EvalSymlinks(secondPathPi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := result.Diagnostics[0]
+		if got.Status != "ready" || got.Version != "1.3.0" || got.ExecutablePath != canonicalSecond {
+			t.Fatalf("pi diagnostic = %+v, want second PATH candidate %s (1.3.0)", got, canonicalSecond)
+		}
+	})
+
+	t.Run("valid PATH candidate still takes precedence over managed and bundled", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		userDir := filepath.Join(root, "user-bin")
+		userPi := filepath.Join(userDir, "pi")
+		writeFakePiScript(t, userPi, "1.3.0")
+		managedPi := filepath.Join(root, "managed", "pi")
+		writeFakePiScript(t, managedPi, "1.6.0")
+		bundledPi := filepath.Join(root, "bundled", "pi")
+		writeFakePiScript(t, bundledPi, "1.5.2")
+
+		result, err := Discover(context.Background(), DiscoveryOptions{
+			Runtimes:     []string{"pi"},
+			ManagedPaths: map[string]string{"pi": managedPi},
+			BundledPaths: map[string]string{"pi": bundledPi},
+			Environment:  map[string]string{"PATH": userDir, "HOME": home},
+			Timeout:      5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalUser, err := filepath.EvalSymlinks(userPi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := result.Diagnostics[0]
+		if got.Status != "ready" || got.Version != "1.3.0" || got.ExecutablePath != canonicalUser {
+			t.Fatalf("pi diagnostic = %+v, want user PATH candidate %s", got, canonicalUser)
+		}
+	})
+
+	t.Run("incompatible PATH shim falls back to managed Pi before bundled Pi", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		shimDir := filepath.Join(root, "shims")
+		writeMiseShimPi(t, filepath.Join(shimDir, "pi"), filepath.Join(root, "mise", "bin", "mise"))
+		managedPi := filepath.Join(root, "managed", "pi")
+		writeFakePiScript(t, managedPi, "1.6.0")
+		bundledPi := filepath.Join(root, "bundled", "pi")
+		writeFakePiScript(t, bundledPi, "1.5.2")
+
+		result, err := Discover(context.Background(), DiscoveryOptions{
+			Runtimes:     []string{"pi"},
+			ManagedPaths: map[string]string{"pi": managedPi},
+			BundledPaths: map[string]string{"pi": bundledPi},
+			Environment:  map[string]string{"PATH": shimDir, "HOME": home},
+			Timeout:      5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalManaged, err := filepath.EvalSymlinks(managedPi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := result.Diagnostics[0]
+		if got.Status != "ready" || got.Version != "1.6.0" || got.ExecutablePath != canonicalManaged {
+			t.Fatalf("pi diagnostic = %+v, want managed candidate %s", got, canonicalManaged)
+		}
+	})
+
+	t.Run("all incompatible candidates preserve highest-priority failure diagnostic", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		shimDir := filepath.Join(root, "shims")
+		miseTarget := filepath.Join(root, "mise", "bin", "mise")
+		writeMiseShimPi(t, filepath.Join(shimDir, "pi"), miseTarget)
+		oldBundled := filepath.Join(root, "bundled", "pi")
+		writeFakePiScript(t, oldBundled, "0.5.0")
+
+		result, err := Discover(context.Background(), DiscoveryOptions{
+			Runtimes:     []string{"pi"},
+			BundledPaths: map[string]string{"pi": oldBundled},
+			Environment:  map[string]string{"PATH": shimDir, "HOME": home},
+			Timeout:      5 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonicalMise, err := filepath.EvalSymlinks(miseTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := result.Diagnostics[0]
+		if got.Status != "incompatible" || got.Error == nil || got.Error.Code != "RUNTIME_INCOMPATIBLE" || got.ExecutablePath != canonicalMise {
+			t.Fatalf("pi diagnostic = %+v, want highest-priority incompatible %s", got, canonicalMise)
+		}
+	})
 }
