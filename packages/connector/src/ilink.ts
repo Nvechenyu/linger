@@ -14,11 +14,13 @@
  *   2. `ret -2 "prepare failed"` is not rate limiting. iLink will not prepare a
  *      bot-initiated send until the peer messages the bot again: the send path
  *      closes a while after their last message, and no volume of retries with a
- *      fresh token reopens it. Measured on a live bot, sends succeeded up to
- *      about 22 minutes after the peer's message and failed after 26, and a
- *      six-message burst closed the window early. So a failed send reports
- *      `session-stale` and the host keeps the item until the peer writes again,
- *      rather than spinning.
+ *      fresh token reopens it. Measured on a live bot, successes were observed
+ *      from a few minutes to 44 minutes after the peer's message, with failures
+ *      interleaved, and a six-message burst closed the window early. The boundary
+ *      is therefore not a fixed age: a send inside the window succeeds and one
+ *      outside it fails, and the age alone does not decide which. So a failed
+ *      send reports `session-stale` and the host keeps the item until the peer
+ *      writes again, rather than spinning.
  *
  * A separate `errcode -14` means the token itself is dead and only the owner,
  * on their own phone, can issue a new one. Retrying that is never correct.
